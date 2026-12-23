@@ -54,8 +54,14 @@ function computeTargets(symbols: string[]): Map<string, number> | null {
   for (const s of symbols) {
     const h = closes.get(s) ?? [];
     if (h.length <= LONG_BARS) return null; // not enough history yet: stay equal-weight
-    shortRet.set(s, h[h.length - 1] / h[h.length - 1 - SHORT_BARS] - 1);
-    longRet.set(s, h[h.length - 1] / h[h.length - 1 - LONG_BARS] - 1);
+    const last = h[h.length - 1];
+    const shortBase = h[h.length - 1 - SHORT_BARS];
+    const longBase = h[h.length - 1 - LONG_BARS];
+    // A non-finite or non-positive close would poison every z-score; fall back to
+    // equal-weight for this rebalance instead of trading on garbage weights.
+    if (![last, shortBase, longBase].every((v) => Number.isFinite(v) && v > 0)) return null;
+    shortRet.set(s, last / shortBase - 1);
+    longRet.set(s, last / longBase - 1);
   }
   const zShort = zScores(shortRet);
   const zLong = zScores(longRet);
