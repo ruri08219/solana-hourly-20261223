@@ -36,6 +36,10 @@ const CAP = 0.24;
 const FLOOR = 0.04;
 const CASH_BUFFER = 0.005; // keep 0.5% cash so buys never bounce off the cash check
 const MAX_SLIPPAGE_BPS = 2000;
+// Only the last LONG_BARS + 1 closes are ever read (see computeTargets), so keep a
+// bounded tail with headroom instead of letting history grow for the whole replay.
+// Trimming from the front preserves every from-the-end index computeTargets uses.
+const MAX_HISTORY = LONG_BARS * 2;
 
 const closes = new Map<string, number[]>();
 let targets: Map<string, number> | null = null;
@@ -43,8 +47,17 @@ let started = false;
 
 function zScores(values: Map<string, number>): Map<string, number> {
   const xs = [...values.values()];
+  // Defence in depth: computeTargets already rejects non-finite closes, but a
+  // non-finite return/score reaching here must not poison every weight with NaN.
+  // Neutral zeros make softmax fall back toward equal weight instead.
+  if (xs.length === 0 || !xs.every((v) => Number.isFinite(v))) {
+    return new Map([...values.keys()].map((s) => [s, 0]));
+  }
   const mean = xs.reduce((a, b) => a + b, 0) / xs.length;
   const sd = Math.sqrt(xs.reduce((a, b) => a + (b - mean) ** 2, 0) / xs.length) || 1e-12;
+  if (!Number.isFinite(mean) || !Number.isFinite(sd) || sd <= 0) {
+    return new Map([...values.keys()].map((s) => [s, 0]));
+  }
   return new Map([...values].map(([s, v]) => [s, (v - mean) / sd]));
 }
 
@@ -69,11 +82,13 @@ function computeTargets(symbols: string[]): Map<string, number> | null {
   const z = zScores(score);
   let w = new Map(symbols.map((s) => [s, Math.exp(SOFTMAX_BETA * z.get(s)!)]));
   const total = [...w.values()].reduce((a, b) => a + b, 0);
+  if (!Number.isFinite(total) || total <= 0) return null; // caller falls back to equal weight
   w = new Map([...w].map(([s, v]) => [s, v / total]));
   // Cap/floor, renormalising until stable.
   for (let i = 0; i < 30; i++) {
     w = new Map([...w].map(([s, v]) => [s, Math.min(CAP, Math.max(FLOOR, v))]));
     const t = [...w.values()].reduce((a, b) => a + b, 0);
+    if (!Number.isFinite(t) || t <= 0) return null;
     w = new Map([...w].map(([s, v]) => [s, v / t]));
     const vs = [...w.values()];
     if (Math.max(...vs) <= CAP + 1e-9 && Math.min(...vs) >= FLOOR - 1e-9) break;
@@ -86,7 +101,10 @@ function currentWeights(state: BarsState, symbols: string[]): Map<string, number
   const w = new Map<string, number>();
   for (const s of symbols) {
     const pos = state.positions.get(s);
-    w.set(s, pos && equity > 0 ? Number(state.value(s, pos.qty)) / equity : 0);
+    const raw = pos && Number.isFinite(equity) && equity > 0 ? Number(state.value(s, pos.qty)) / equity : 0;
+    // A weight is a share of equity: clamp garbage (NaN, negative, >100%) into
+    // range so drift/deficit maths downstream always sees a sane number.
+    w.set(s, Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0);
   }
   return w;
 }
@@ -98,13 +116,14 @@ export async function main(): Promise<void> {
       for (const bar of batch.bars) {
         const h = closes.get(bar.symbol) ?? [];
         h.push(Number(bar.c));
+        if (h.length > MAX_HISTORY) h.splice(0, h.length - MAX_HISTORY);
         closes.set(bar.symbol, h);
       }
       if (state.warmingUp) return [];
 
       const tradeBar = state.seq - state.warmupBars;
       const equity = Number(state.equity);
-      if (equity <= 0) return [];
+      if (!Number.isFinite(equity) || equity <= 0) return [];
 
       if (!started || tradeBar % REBALANCE_EVERY === 0) {
         targets =
