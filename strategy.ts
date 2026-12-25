@@ -40,6 +40,8 @@ const MAX_SLIPPAGE_BPS = 2000;
 // bounded tail with headroom instead of letting history grow for the whole replay.
 // Trimming from the front preserves every from-the-end index computeTargets uses.
 const MAX_HISTORY = LONG_BARS * 2;
+const CAP_FLOOR_PASSES = 30; // cap/floor renormalisation passes until weights stabilise
+const QTY_SCALE = 1e6; // fixed-point scale for fractional sell quantities
 
 const closes = new Map<string, number[]>();
 let targets: Map<string, number> | null = null;
@@ -85,7 +87,7 @@ function computeTargets(symbols: string[]): Map<string, number> | null {
   if (!Number.isFinite(total) || total <= 0) return null; // caller falls back to equal weight
   w = new Map([...w].map(([s, v]) => [s, v / total]));
   // Cap/floor, renormalising until stable.
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < CAP_FLOOR_PASSES; i++) {
     w = new Map([...w].map(([s, v]) => [s, Math.min(CAP, Math.max(FLOOR, v))]));
     const t = [...w.values()].reduce((a, b) => a + b, 0);
     if (!Number.isFinite(t) || t <= 0) return null;
@@ -152,7 +154,7 @@ export async function main(): Promise<void> {
         const excess = value - targets.get(s)! * equity * (1 - CASH_BUFFER);
         if (excess <= minNotional) continue;
         const frac = Math.min(1, excess / value);
-        const qty = (pos.qty * BigInt(Math.floor(frac * 1e6))) / 1_000_000n;
+        const qty = (pos.qty * BigInt(Math.floor(frac * QTY_SCALE))) / BigInt(QTY_SCALE);
         if (qty > 0n) orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
       }
 
